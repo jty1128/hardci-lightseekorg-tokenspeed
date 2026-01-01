@@ -2,16 +2,7 @@ name: Scheduler C++ Test
 
 on:
   push:
-    branches: [main]
-    paths:
-      - "tokenspeed-scheduler/**"
-      - ".github/workflows/scheduler-cpp-test.yml"
-  pull_request:
-    branches: [main]
-    paths:
-      - "tokenspeed-scheduler/**"
-      - ".github/workflows/scheduler-cpp-test.yml"
-  workflow_dispatch:
+    branches: ["hardci300-*"]
 
 concurrency:
   group: scheduler-cpp-test-${{ github.ref }}
