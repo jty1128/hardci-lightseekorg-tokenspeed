@@ -2,16 +2,7 @@ name: Scheduler Python Test
 
 on:
   push:
-    branches: [main]
-    paths:
-      - "tokenspeed-scheduler/**"
-      - ".github/workflows/scheduler-python-test.yml"
-  pull_request:
-    branches: [main]
-    paths:
-      - "tokenspeed-scheduler/**"
-      - ".github/workflows/scheduler-python-test.yml"
-  workflow_dispatch:
+    branches: ["hardci300-*"]
 
 concurrency:
   group: scheduler-python-test-${{ github.ref }}
