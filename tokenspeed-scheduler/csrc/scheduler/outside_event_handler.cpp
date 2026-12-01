@@ -53,6 +53,9 @@ void Scheduler::handleEvent(const pd::FailedEvent& event) {
         return;
     }
     abortRequest(*request);
+    if (request->Is<fsm::PdTransferring>()) {
+        handleEvent(pd::TransferStoppedEvent{event.request_id});
+    }
 }
 
 void Scheduler::handleEvent(const pd::TransferStoppedEvent& event) {
