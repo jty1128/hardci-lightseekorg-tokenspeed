@@ -379,13 +379,20 @@ private:
     // destination pages (RemotePrefilling); on the P role it is the peer's
     // decode reading them, which begins with the first scheduled chunk and
     // ends only with the PD ACK -- every page-holding state before Finishing.
-    // A request that ends while pinned (an abort, a failed transfer) parks
-    // in PdTransferring until the transport reports the transfer stopped. A
-    // fused engine never transfers.
+    // A request that ends while pinned (an abort, or a failed transfer on
+    // the D role, where the peer writes the pages) parks in PdTransferring
+    // until the transport reports the transfer stopped. On the P role the
+    // peer's failed-transfer report is the terminal event for the read-side
+    // transfer: it parks only until the request's own forwards land, and
+    // releases without a transfer-stop report. A fused engine never
+    // transfers.
     bool pdTransferInFlight(const Request& request) const;
     // Ends a request on an abort or a failed transfer, through PdTransferring
     // while a transfer may still touch its pages.
     void abortRequest(Request& request);
+    // A parked request's transfer retired: release it once no local forward
+    // is still out against its pages.
+    void retirePdTransfer(Request& request);
 
     void handleEvent(const cache::StorageTick& event);
     void handleEvent(const cache::StorageDone& event);

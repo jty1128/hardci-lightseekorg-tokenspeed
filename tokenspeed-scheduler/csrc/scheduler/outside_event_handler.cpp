@@ -53,19 +53,39 @@ void Scheduler::handleEvent(const pd::FailedEvent& event) {
         return;
     }
     abortRequest(*request);
+    // On the P role the peer's failure is the terminal event for the
+    // read-side transfer: no separate transport-stop report will follow, so
+    // the request retires here -- immediately when no forward is out, or once
+    // its own outstanding forwards land (they still write its pages). The D
+    // role keeps waiting for TransferStoppedEvent: the peer writes the
+    // destination pages, and only the transport knows when it stopped.
+    if (config_.role == Role::kP) {
+        retirePdTransfer(*request);
+    }
 }
 
 void Scheduler::handleEvent(const pd::TransferStoppedEvent& event) {
     Request* request = findRequest(event.request_id);
-    if (request != nullptr && request->Is<fsm::PdTransferring>()) {
-        // Transport retirement does not fence this engine's queued forwards.
-        if (request->ResultsInFlight() > 0) {
-            request->RetirePdFailure();
-            return;
-        }
-        request->ClearPdAbort();
-        request->Apply(fsm::TransferStoppedEvent{&coordinator_});
+    if (request != nullptr) {
+        retirePdTransfer(*request);
     }
+}
+
+// A parked request's transfer retired: the pages return once every local
+// forward out against them has landed (a retired transfer publishes nothing).
+// With a forward still out the retirement is recorded and the request waits
+// for that result; with none it leaves now. Transport retirement does not
+// fence this engine's queued forwards.
+void Scheduler::retirePdTransfer(Request& request) {
+    if (!request.Is<fsm::PdTransferring>()) {
+        return;
+    }
+    if (request.ResultsInFlight() > 0) {
+        request.RetirePdFailure();
+        return;
+    }
+    request.ClearPdAbort();
+    request.Apply(fsm::TransferStoppedEvent{&coordinator_});
 }
 
 void Scheduler::handleEvent(const pd::SucceededEvent& event) {
@@ -392,6 +412,14 @@ void Scheduler::handleEvent(const forward::ExtendResult& event) {
     if (Request* request = findRequest(event.request_id)) {
         request->NoteResultLanded();
         request->Apply(fsm::ExtendResultEvent{event.tokens});
+        // A result is the only remaining reference a retired transfer waits
+        // for: with none of this request's forwards left, a parked request
+        // whose transfer already retired leaves at once. A parked request
+        // whose transfer is still stopping keeps its pages for the transport.
+        if (request->PdFailureRetired() && request->ResultsInFlight() == 0) {
+            request->ClearPdAbort();
+            request->Apply(fsm::TransferStoppedEvent{&coordinator_});
+        }
         if (!event.spec_candidate_ids.empty()) {
             request->StoreSpecCandidates(event.spec_candidate_ids);
         }
@@ -406,7 +434,10 @@ void Scheduler::handleEvent(const forward::Abort& event) {
 
 void Scheduler::abortRequest(Request& request) {
     if (pdTransferInFlight(request)) {
-        // The transport stops the transfer; the pages wait for it.
+        // The transport stops the transfer; the pages wait for it. Record
+        // the end first so a repeated abort cannot restart the transfer
+        // wait and a late success cannot resurrect the request.
+        request.DeferPdAbort();
         request.Apply(fsm::StopPdTransferEvent{});
     } else {
         request.Apply(fsm::AbortEvent{&coordinator_});

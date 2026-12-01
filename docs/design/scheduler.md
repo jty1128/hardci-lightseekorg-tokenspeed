@@ -1245,14 +1245,19 @@ still address. P publication keeps its source references, including State
 checkpoints, and D publishes its landing table after successful receive.
 The owner-tail copy-in runs only on the fused role, which never transfers.
 
-A pinned request that ends — an abort, or a failed transfer — does not free
-its pages: the transfer may still be reading or writing them. It parks whole in
+A pinned request that ends — an abort, or a failed transfer on the D role,
+where the peer writes the destination pages — does not free its pages: the
+transfer may still be reading or writing them. It parks whole in
 `PdTransferring`, which is pinned on both roles, until the transport reports
 `pd::TransferStoppedEvent` once every reader and writer on every rank stopped
 (or the transfer's success lands first), and every outstanding local forward
-result has landed. Observing transport retirement before a local result records
-that fact on the request; a repeated abort cannot restart the transfer wait.
-Nothing is scheduled, published or retracted from that state.
+result has landed. On the P role the peer's failed-transfer report is the
+terminal event for the read-side transfer: no transport-stop report can follow
+it, so the request retires there — leaving immediately when no forward is out,
+or once its own outstanding forwards land. Observing transport retirement
+before a local result records that fact on the request; a repeated abort cannot
+restart the transfer wait. Nothing is scheduled, published or retracted from
+that state.
 
 **Restore: n/a.** Nothing on this role is ever `Retracted`, so the restore
 phase does not exist in its grammar; `Validate` refuses a snapshot pool on it.
