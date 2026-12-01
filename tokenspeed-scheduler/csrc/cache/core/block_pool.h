@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -374,6 +375,9 @@ public:
     }
 
     void Release(CacheBlockLocation location) noexcept {
+        if (std::getenv("TS_TRACE") != nullptr) {
+            std::fprintf(stderr, "REL parent=%d slot=%d\n", location.lcm_block_id, location.slot_index);
+        }
         FatalCheck(location.lcm_block_id > 0 && static_cast<std::size_t>(location.lcm_block_id) <= lcm_blocks_.size(),
                    "CacheBlock location has invalid LCM block id");
         LcmBlock& parent = lcm_blocks_[static_cast<std::size_t>(location.lcm_block_id - 1)];
@@ -847,6 +851,12 @@ private:
 
     CacheBlockRef createBlockRef(std::uint32_t group_id, std::int32_t slots_per_parent, CacheBlockLocation location) {
         using Control = internal_cache_block_ref::CacheBlockControl;
+        if (std::getenv("TS_TRACE") != nullptr) {
+            std::fprintf(stderr, "ACQ g=%u parent=%d slot=%d page=%lld\n", group_id, location.lcm_block_id,
+                         location.slot_index,
+                         static_cast<long long>(1 + (static_cast<std::int64_t>(location.lcm_block_id) - 1) *
+                                                         slots_per_parent + location.slot_index));
+        }
         if (slots_per_parent > kInlineOccupancySlots) [[unlikely]] {
             LcmBlock& parent = lcm_blocks_[static_cast<std::size_t>(location.lcm_block_id - 1)];
             if (parent.wide_occupancy == nullptr) {
