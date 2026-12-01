@@ -135,16 +135,27 @@ def _fragment(scheduler, prompts: int, shards: int) -> None:
     assert scheduler.request_token_size(f"a{prompts - 1}") == -1
 
 
-# 28 parents, two history blocks per parent: eight prompts leave eight holes;
-# a 126-token prompt (the bound is 128) holds 16 history blocks and the
-# copy-in block of its prompt end, which fill the holes first, so after its
-# first 64-token chunk they span 13 history parents instead of 9; its second
-# chunk needs eight sliding parents and the sliding copy-in block's, which
-# seven cached sliding pages cannot fund. The compaction re-places the block
-# alone in a fresh parent (slot 14, page 5) and the copy-in block (page 8)
-# into the slots of the cached pages beside the request's own blocks (pages 13
-# and 19, cleared; page 13 zeroed, page 19 left to the copy-in that fills it
-# whole), and the two parents they leave fund the retry.
+def _leave_device_tail_bound_to_one_bucket(scheduler, prompt: list[int]) -> None:
+    """Leave X's full pages in bucket 1 and its tail in bucket 0."""
+    _submit(scheduler, "holder", list(range(60000, 60008)))
+    _submit(scheduler, "X", prompt)
+    first = scheduler.next_execution_plan()
+    events = ts.ExecutionEvent()
+    events.add_event(_event("Abort", "holder"))
+    events.add_event(_event("ExtendResult", "holder", tokens=[7]))
+    events.add_event(_event("ExtendResult", "X", tokens=[]))
+    scheduler.advance(events)
+    while scheduler.request_token_size("X") != -1:
+        _step(scheduler, shards=2)
+
+
+# 28 parents, two history blocks per parent: request-aware placement pairs the
+# prompt end and copy-in into parent 25, packs the written prefix into fresh
+# parents, then falls back to the cached holes once empty parents reach the
+# sliding group's reserve. The second chunk needs eight sliding parents and
+# the sliding copy-in block's, which seven cached sliding pages cannot fund;
+# the compaction re-places the unwritten prompt-end block into a cleared
+# cached slot, and the parent it leaves funds the retry.
 def test_lone_request_within_the_bound_completes_on_a_fragmented_pool() -> None:
     scheduler = ts.Scheduler(_config(parents=28, chunk=64, packing=2, shards=1))
     assert scheduler.max_single_request_tokens() == 128
@@ -158,7 +169,7 @@ def test_lone_request_within_the_bound_completes_on_a_fragmented_pool() -> None:
     assert list(op.request_ids) == ["R"]
     assert list(op.input_lengths) == [64]
     row = [page for page in op.block_tables[HISTORY][0] if page != -1]
-    assert row == [14, 20, 26, 32, 38, 44, 49, 50, 51, 52, 53, 54, 55, 56, 5, 2]
+    assert row == [51, 52, 53, 54, 55, 56, 5, 6, 44, 38, 32, 26, 20, 14, 8, 49]
     assert scheduler.empty_lcm_blocks() == 0
     assert scheduler.host_cache_stats().lone_compactions == 0
 
@@ -167,13 +178,14 @@ def test_lone_request_within_the_bound_completes_on_a_fragmented_pool() -> None:
     assert list(op.request_ids) == ["R"]
     assert list(op.extend_prefix_lens) == [64]
     row = [page for page in op.block_tables[HISTORY][0] if page != -1]
-    assert row == [14, 20, 26, 32, 38, 44, 49, 50, 51, 52, 53, 54, 55, 56, 13, 2]
-    assert second.pages_to_zero[HISTORY] == [13]
+    assert row == [51, 52, 53, 54, 55, 56, 5, 6, 7, 38, 32, 26, 20, 14, 8, 49]
+    assert second.pages_to_zero[HISTORY] == [7]
+    assert second.pages_to_zero["sliding"] == [8, 11, 14, 17, 20, 23, 22, 1]
     assert all(not copies for copies in second.pages_to_copy.values())
     stats = scheduler.host_cache_stats()
     assert stats.lone_compactions == 1
-    assert stats.lone_compaction_moves == 2
-    assert stats.device_evictions.compaction.blocks == 2
+    assert stats.lone_compaction_moves == 1
+    assert stats.device_evictions.compaction.blocks == 1
 
     _step(scheduler, shards=1)
     assert scheduler.request_token_size("R") == -1
@@ -197,11 +209,9 @@ def test_lone_request_on_an_empty_pool_never_compacts() -> None:
 # Two KV-parallel shards, one block of each per parent: the twelve prompts'
 # holes all sit in bucket 1, where the prompt end's block (slot 31, page 20)
 # and its copy-in block land first and the balanced allocator fills seven
-# more before opening fresh parents. Those two keep their bucket: each
-# re-places within bucket 1 into a slot one of the request's free unwritten
-# blocks gives up (pages 82 and 6), and those blocks move to the bucket-0
-# slots of cached pages beside the request's own blocks (pages 31 and 37,
-# cleared): only an unwritten block without a copy-in block beside it may
+# more before opening fresh parents. Two free unwritten blocks move from
+# bucket 1 to the bucket-0 slots of cached pages beside the request's own
+# blocks: only an unwritten block without a copy-in block beside it may
 # change bucket, and nothing is copied.
 def test_unwritten_blocks_re_place_across_buckets_under_kv_parallelism() -> None:
     scheduler = ts.Scheduler(_config(parents=44, chunk=128, packing=2, shards=2))
@@ -213,28 +223,24 @@ def test_unwritten_blocks_re_place_across_buckets_under_kv_parallelism() -> None
     first = _step(scheduler, shards=2)
     (op,) = first.forward
     before = [page for page in op.block_tables[HISTORY][0] if page != -1]
-    holes, fresh, late = (
-        [32, 38, 44, 50, 56, 62, 68],
-        list(range(73, 89)),
-        [5, 6, 11, 12, 17, 18, 23, 24, 20],
-    )
-    assert before == holes + fresh + late
+    assert before == [
+        73, *range(77, 89), 5, 6, 11, 12, 17, 18, 23, 24, 75, 68, 62, 56, 50,
+        44, 38, 32, 26, 20, 74,
+    ]
     second = _step(scheduler, shards=2)
     (op,) = second.forward
     assert list(op.extend_prefix_lens) == [128]
     after = [page for page in op.block_tables[HISTORY][0] if page != -1]
     expected = list(before)
-    expected[16], expected[24], expected[31] = 31, 37, 6
+    expected[22], expected[23] = 19, 25
     assert after == expected
-    # A page's bucket is (page - 1) % shards: the prompt end's block stays in
-    # bucket 1 (20 -> 6), the displaced free blocks leave it (82 -> 31, 6 -> 37).
-    assert [(page - 1) % 2 for page in (20, 6, 82, 31, 37)] == [1, 1, 1, 0, 0]
-    # Page 82, the copy-in block's new place, is not zeroed.
-    assert second.pages_to_zero[HISTORY] == [31, 37, 6]
+    assert [(page - 1) % 2 for page in (68, 62, 74)] == [1, 1, 1]
+    assert [(page - 1) % 2 for page in (19, 25)] == [0, 0]
+    assert second.pages_to_zero[HISTORY] == [19, 25]
     assert all(not copies for copies in second.pages_to_copy.values())
     stats = scheduler.host_cache_stats()
     assert stats.lone_compactions == 1
-    assert stats.lone_compaction_moves == 4
+    assert stats.lone_compaction_moves == 2
     assert stats.device_evictions.compaction.blocks == 2
     _step(scheduler, shards=2)
     assert scheduler.request_token_size("R") == -1
@@ -256,9 +262,7 @@ def test_lone_first_admission_that_can_never_fit_is_aborted() -> None:
     scheduler = ts.Scheduler(cfg)
     assert scheduler.max_single_request_tokens() == 32
     prompt = list(range(20000, 20017))
-    _submit(scheduler, "X", prompt)
-    for _ in range(4):
-        _step(scheduler, shards=2)
+    _leave_device_tail_bound_to_one_bucket(scheduler, prompt)
     assert scheduler.request_token_size("X") == -1
 
     _submit(scheduler, "R", prompt + list(range(50000, 50014)))
